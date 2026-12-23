@@ -1,0 +1,170 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '9.2.1' }
+      - name: files
+        run: |
+          mkdir -p src/main/resources src/main/java/ru/cartmod
+          cat > settings.gradle <<'END'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'cartmod'
+          END
+          cat > build.gradle <<'END'
+          plugins { id 'fabric-loom' version '1.14-SNAPSHOT' }
+          version = '1.0.0'
+          group = 'ru.cartmod'
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.11'
+              mappings 'net.fabricmc:yarn:1.21.11+build.4:v2'
+              modImplementation 'net.fabricmc:fabric-loader:0.18.4'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.141.1+1.21.11'
+          }
+          tasks.withType(JavaCompile).configureEach { options.release = 21; options.encoding = 'UTF-8' }
+          END
+          cat > gradle.properties <<'END'
+          org.gradle.jvmargs=-Xmx2G
+          END
+          cat > src/main/resources/fabric.mod.json <<'END'
+          {
+            "schemaVersion": 1,
+            "id": "cartmod",
+            "version": "1.0.0",
+            "name": "Cart Helper",
+            "environment": "client",
+            "entrypoints": { "client": ["ru.cartmod.CartMod"] },
+            "depends": { "minecraft": "1.21.11", "fabricloader": ">=0.18.1", "fabric-api": "*" }
+          }
+          END
+          cat > src/main/java/ru/cartmod/CartMod.java <<'END'
+          package ru.cartmod;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+          import net.minecraft.block.*;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.item.*;
+          import net.minecraft.util.ActionResult;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.hit.HitResult;
+          import net.minecraft.util.math.*;
+          import net.minecraft.world.RaycastContext;
+
+          import java.util.function.Predicate;
+
+          public class CartMod implements ClientModInitializer {
+              private static final int DELAY = 2; // тиков между действиями
+              private BlockPos rail, firePos;
+              private int step, wait, oldSlot;
+
+              @Override
+              public void onInitializeClient() {
+                  UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
+                      if (world.isClient() && step == 0
+                              && player.getStackInHand(hand).isOf(Items.TNT_MINECART)
+                              && world.getBlockState(hit.getBlockPos()).getBlock() instanceof AbstractRailBlock) {
+                          rail = hit.getBlockPos().toImmutable();
+                          oldSlot = player.getInventory().getSelectedSlot();
+                          step = 1;
+                          wait = DELAY;
+                      }
+                      return ActionResult.PASS;
+                  });
+                  ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+              }
+
+              private void tick(MinecraftClient mc) {
+                  if (step == 0) return;
+                  ClientPlayerEntity p = mc.player;
+                  if (p == null || mc.world == null || mc.currentScreen != null) { step = 0; return; }
+                  if (wait-- > 0) return;
+                  wait = DELAY;
+
+                  if (step == 1) {            // огонь
+                      double dx = p.getX() - (rail.getX() + 0.5);
+                      double dz = p.getZ() - (rail.getZ() + 0.5);
+                      Direction side = Math.abs(dx) > Math.abs(dz)
+                              ? (dx > 0 ? Direction.EAST : Direction.WEST)
+                              : (dz > 0 ? Direction.SOUTH : Direction.NORTH);
+                      firePos = rail.offset(side);
+                      if (!canPlace(mc, firePos) || !select(p, s -> s.isOf(Items.FLINT_AND_STEEL))) { finish(p); return; }
+                      clickTop(mc, firePos.down());
+                      step = 2;
+                  } else if (step == 2) {     // полублок, только если нужен
+                      if (!mc.world.getBlockState(firePos).isOf(Blocks.FIRE)) { finish(p); return; }
+                      BlockPos slab = firePos.offset(Direction.getFacing(
+                              firePos.getX() - rail.getX(), 0, firePos.getZ() - rail.getZ()));
+                      if (needSlab(mc, p, slab) && select(p, s -> s.getItem() instanceof BlockItem b
+                              && b.getBlock() instanceof SlabBlock)) {
+                          clickTop(mc, slab.down());
+                      }
+                      step = 3;
+                  } else {                    // выстрел
+                      if (select(p, s -> s.isOf(Items.CROSSBOW) && CrossbowItem.isCharged(s))) {
+                          Vec3d d = new Vec3d(rail.getX() + 0.5, rail.getY() + 0.35, rail.getZ() + 0.5)
+                                  .subtract(p.getEyePos().add(0, -0.1, 0));
+                          p.setYaw((float) Math.toDegrees(Math.atan2(-d.x, d.z)));
+                          p.setPitch((float) -Math.toDegrees(Math.atan2(d.y, Math.hypot(d.x, d.z))));
+                          mc.interactionManager.interactItem(p, Hand.MAIN_HAND);
+                      }
+                      finish(p);
+                  }
+              }
+
+              private boolean canPlace(MinecraftClient mc, BlockPos pos) {
+                  return mc.world.getBlockState(pos).isReplaceable()
+                          && mc.world.getFluidState(pos).isEmpty()
+                          && mc.world.getBlockState(pos.down()).isSideSolidFullSquare(mc.world, pos.down(), Direction.UP);
+              }
+
+              private boolean needSlab(MinecraftClient mc, ClientPlayerEntity p, BlockPos slab) {
+                  if (rail.getY() != p.getBlockY()) return false;                  // разная высота
+                  if (!canPlace(mc, slab)) return false;                           // нет места
+                  if (p.getBoundingBox().intersects(new Box(slab))) return false;  // там стоишь ты
+                  // есть ли уже что-то между взрывом и ногами
+                  HitResult r = mc.world.raycast(new RaycastContext(
+                          Vec3d.ofCenter(rail), new Vec3d(p.getX(), p.getY() + 0.2, p.getZ()),
+                          RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
+                  return r.getType() == HitResult.Type.MISS;
+              }
+
+              private boolean select(ClientPlayerEntity p, Predicate<ItemStack> wanted) {
+                  for (int i = 0; i < 9; i++) {
+                      if (wanted.test(p.getInventory().getStack(i))) {
+                          p.getInventory().setSelectedSlot(i);
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+
+              private void clickTop(MinecraftClient mc, BlockPos pos) {
+                  Vec3d top = new Vec3d(pos.getX() + 0.5, pos.getY() + 1, pos.getZ() + 0.5);
+                  mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND,
+                          new BlockHitResult(top, Direction.UP, pos, false));
+                  mc.player.swingHand(Hand.MAIN_HAND);
+              }
+
+              private void finish(ClientPlayerEntity p) {
+                  p.getInventory().setSelectedSlot(oldSlot);
+                  step = 0;
+              }
+          }
+          END
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with: { name: cartmod-jar, path: build/libs/*.jar }
